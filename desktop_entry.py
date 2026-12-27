@@ -672,6 +672,10 @@ def _relaunch_without_console():
 
 
 def run():
+    # 1.5.8: audiobook speech worker. Must not start the app, tray, or a second instance.
+    if "--audiobook-worker" in sys.argv:
+        import audiobook
+        raise SystemExit(audiobook.worker_main() or 0)
     if _relaunch_without_console():
         return
     try:

@@ -12,14 +12,18 @@ ffmpeg does the AAC/MP4 work. It is not bundled (it would add ~100 MB to every d
 when there is one, otherwise it downloads a pinned build once (size and sha256 checked) and keeps only ffmpeg.exe in
 <app>/tools/ (the updaters never touch that folder).
 """
+import atexit
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -290,15 +294,26 @@ def _render_pcm(L, items, st):
     return (np.clip(x, -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
 
-def _chapter_audio(L, slug, num, st):
-    """Cached chapter m4a: returns (path, seconds, title, rendered_now)."""
+def _cached_chapter(L, slug, num, st):
+    """Return a cached chapter without loading the speech model, or None if it must be rendered."""
     title, items, key = _chapter_plan(L, slug, num, st)
     cd = cache_dir(slug)
-    cd.mkdir(parents=True, exist_ok=True)
     audio, meta = cd / ("ch%04d.m4a" % num), cd / ("ch%04d.json" % num)
     old = P.read_json(meta, {}) or {}
     if audio.is_file() and old.get("key") == key and old.get("seconds"):
         return audio, float(old["seconds"]), title, False
+    return None
+
+
+def _chapter_audio(L, slug, num, st):
+    """Cached chapter m4a: returns (path, seconds, title, rendered_now)."""
+    hit = _cached_chapter(L, slug, num, st)
+    if hit:
+        return hit
+    title, items, key = _chapter_plan(L, slug, num, st)
+    cd = cache_dir(slug)
+    cd.mkdir(parents=True, exist_ok=True)
+    audio, meta = cd / ("ch%04d.m4a" % num), cd / ("ch%04d.json" % num)
     pcm = _render_pcm(L, items, st)
     tmp = cd / ("ch%04d.tmp.m4a" % num)
     _run_ffmpeg(["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", "pipe:0", "-c:a", "aac", "-b:a", BITRATE,
@@ -361,6 +376,7 @@ def stop():
         if JOB["running"]:
             JOB["stop"] = True
             JOB["message"] = "Stopping..."
+    _stop_worker()
 
 
 def start(slug, ch_from=None, ch_to=None, per_vol=PER_VOL_DEFAULT, allow_download=False, fill=False):
@@ -419,7 +435,7 @@ def _run(slug, vols, per_vol, mode="polished"):
                     raise Stopped()
                 JOB.update({"chapter": c["num"], "message": "Chapter %d: %s" % (c["num"], c["title"])})
                 t0 = time.time()
-                path, secs, title, fresh = _chapter_audio(L, slug, c["num"], st)
+                path, secs, title, fresh = _chapter_audio_isolated(slug, c["num"], st)
                 if fresh:
                     rendered += 1
                     render_time += time.time() - t0
@@ -440,7 +456,10 @@ def _run(slug, vols, per_vol, mode="polished"):
         JOB.update({"phase": "stopped", "message": "Stopped. Start again to continue - finished chapters are kept."})
         log("export stopped for %s at %d/%d chapters" % (slug, JOB["done"], JOB["total"]))
     except Exception as e:
-        JOB.update({"phase": "error", "error": str(e)[:400], "message": "Problem: %s" % str(e)[:300]})
+        if isinstance(e, MemoryProblem):
+            JOB.update({"phase": "error", "error": str(e)[:400], "message": str(e)[:400]})
+        else:
+            JOB.update({"phase": "error", "error": str(e)[:400], "message": "Problem: %s" % str(e)[:300]})
         log("export failed for %s: %s" % (slug, e))
         try:
             import traceback
@@ -448,6 +467,7 @@ def _run(slug, vols, per_vol, mode="polished"):
         except Exception:
             pass
     finally:
+        _stop_worker()
         JOB.update({"running": False, "stop": False, "finished": time.strftime("%Y-%m-%d %H:%M:%S")})
 
 
@@ -523,3 +543,311 @@ def open_folder(slug):
     else:
         subprocess.Popen(["xdg-open", str(d)])
     return str(d)
+
+# ---------------------------------------------------------------- 1.5.8: speech in a separate process
+# Kokoro / ONNX Runtime keeps memory across many paragraph syntheses. A long export grew to tens of GB and then
+# could not allocate a normal chapter buffer. The speech itself now runs in a child process, which is restarted
+# every WORKER_RESTART_EVERY freshly rendered chapters so Windows takes that memory back. Cached chapters are
+# still read by the same _chapter_audio code, so existing cache keys and files stay valid.
+WORKER_FLAG = "--audiobook-worker"
+WORKER_RESTART_EVERY = 8
+MEMORY_MESSAGE = ("The computer ran low on memory while making the audiobook. "
+                  "Finished chapters are saved. Restart Novel Polisher, then start the export again to continue.")
+
+
+class MemoryProblem(RuntimeError):
+    pass
+
+
+class WorkerDied(RuntimeError):
+    pass
+
+
+_WORKER = {"proc": None, "dir": None, "job": None, "fresh": 0, "seq": 0}
+_WORKER_LOCK = threading.Lock()
+
+
+def _is_memory_error(exc):
+    if isinstance(exc, MemoryError):
+        return True
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return "memory" in name or "unable to allocate" in text or "out of memory" in text
+
+
+def _prepare_worker_paths():
+    """Same folders desktop_entry sets for the packaged app. The worker does not start the app."""
+    if getattr(sys, "frozen", False):
+        home = Path(sys.executable).resolve().parent
+        P.APP_DIR = home
+        P.PROJECTS_DIR = home / "projects"
+        P.EXPORTS_DIR = home / "exports"
+        P.UPLOADS_DIR = home / "uploads"
+        P.PROMPTS_PATH = home / "prompts.json"
+
+
+def _pid_alive(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    SYNCHRONIZE = 0x00100000
+    h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+    if not h:
+        return False
+    rc = ctypes.windll.kernel32.WaitForSingleObject(h, 0)
+    ctypes.windll.kernel32.CloseHandle(h)
+    return rc == 258  # WAIT_TIMEOUT: still running
+
+
+def _watch_parent(pid):
+    while True:
+        time.sleep(1.0)
+        if not _pid_alive(pid):
+            os._exit(0)
+
+
+def worker_main(argv=None):
+    """Child process: render requested chapters, and exit if the parent goes away."""
+    argv = list(sys.argv if argv is None else argv)
+    _prepare_worker_paths()
+    try:
+        idx = argv.index(WORKER_FLAG)
+        comm = Path(argv[idx + 1])
+        parent = int(argv[idx + 2])
+    except (ValueError, IndexError):
+        return 2
+    threading.Thread(target=_watch_parent, args=(parent,), name="audiobook-parent-watch", daemon=True).start()
+    seen = None
+    while True:
+        if (comm / "stop").exists():
+            return 0
+        req_path = comm / "request.json"
+        if req_path.is_file():
+            try:
+                req = json.loads(req_path.read_text(encoding="utf-8"))
+            except Exception:
+                time.sleep(0.1)
+                continue
+            rid = req.get("id")
+            if rid != seen:
+                seen = rid
+                try:
+                    L = _listen()
+                    if L is None:
+                        raise RuntimeError("The audiobook needs the Listen version of Novel Polisher (it uses the Listen voice).")
+                    path, secs, title, fresh = _chapter_audio(L, req["slug"], int(req["num"]), req["st"])
+                    resp = {"ok": True, "path": str(path), "seconds": secs, "title": title, "fresh": bool(fresh)}
+                except Exception as e:
+                    resp = {"ok": False, "memory": _is_memory_error(e), "error": str(e)[:400],
+                            "trace": traceback.format_exc()[-1500:]}
+                tmp = comm / ("response-%s.json.tmp" % rid)
+                tmp.write_text(json.dumps(resp), encoding="utf-8")
+                os.replace(str(tmp), str(comm / ("response-%s.json" % rid)))
+        time.sleep(0.15)
+
+
+def _make_kill_job():
+    """Windows job that kills the worker (and its ffmpeg) when this process exits."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = k.CreateJobObjectW(None, None)
+    if not handle:
+        return None
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IO(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_uint64) for n in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class EXT(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BASIC),
+            ("IoInfo", IO),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    info = EXT()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not k.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        k.CloseHandle(handle)
+        return None
+    return handle
+
+
+def _assign_kill_job(proc):
+    job = _WORKER.get("job")
+    if not job or os.name != "nt":
+        return
+    import ctypes
+    try:
+        ctypes.windll.kernel32.AssignProcessToJobObject(job, int(proc._handle))
+    except Exception:
+        pass
+
+
+def _worker_command(comm):
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable]
+    else:
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe")
+        if os.name == "nt" and pyw.is_file():
+            exe = pyw
+        cmd = [str(exe), str(Path(__file__).resolve().parent / "desktop_entry.py")]
+    cmd += [WORKER_FLAG, str(comm), str(os.getpid())]
+    return cmd
+
+
+def _stop_worker():
+    with _WORKER_LOCK:
+        proc = _WORKER.get("proc")
+        comm = _WORKER.get("dir")
+        _WORKER["proc"] = None
+        _WORKER["dir"] = None
+        _WORKER["fresh"] = 0
+    if comm:
+        try:
+            (Path(comm) / "stop").write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    if comm:
+        shutil.rmtree(comm, ignore_errors=True)
+
+
+def _start_worker():
+    _stop_worker()
+    comm = tempfile.mkdtemp(prefix="np_audiobook_worker_")
+    flags = _NOWIN
+    if os.name == "nt":
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        _worker_command(comm),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=flags, close_fds=True,
+    )
+    if _WORKER.get("job") is None:
+        _WORKER["job"] = _make_kill_job()
+    _assign_kill_job(proc)
+    with _WORKER_LOCK:
+        _WORKER["proc"] = proc
+        _WORKER["dir"] = comm
+        _WORKER["fresh"] = 0
+    log("speech worker started (pid %s)" % proc.pid)
+    return proc
+
+
+def _worker_alive():
+    proc = _WORKER.get("proc")
+    return proc is not None and proc.poll() is None
+
+
+def _ask_worker(slug, num, st):
+    if not _worker_alive():
+        _start_worker()
+    proc = _WORKER["proc"]
+    comm = Path(_WORKER["dir"])
+    _WORKER["seq"] += 1
+    rid = _WORKER["seq"]
+    req = {"id": rid, "slug": slug, "num": int(num), "st": st}
+    tmp = comm / "request.json.tmp"
+    tmp.write_text(json.dumps(req), encoding="utf-8")
+    os.replace(str(tmp), str(comm / "request.json"))
+    resp_path = comm / ("response-%s.json" % rid)
+    while True:
+        if JOB["stop"]:
+            _stop_worker()
+            raise Stopped()
+        if resp_path.is_file():
+            try:
+                resp = json.loads(resp_path.read_text(encoding="utf-8"))
+            except Exception:
+                time.sleep(0.1)
+                continue
+            try:
+                resp_path.unlink()
+            except OSError:
+                pass
+            return resp
+        if proc.poll() is not None:
+            raise WorkerDied("speech worker exited with code %s" % proc.returncode)
+        time.sleep(0.2)
+
+
+def _chapter_audio_isolated(slug, num, st):
+    """Render one chapter in the speech worker. Retry once with a fresh worker after a memory failure."""
+    L = _listen()
+    if L is not None:
+        hit = _cached_chapter(L, slug, num, st)
+        if hit:
+            return hit
+    last = None
+    for attempt in (1, 2):
+        try:
+            resp = _ask_worker(slug, num, st)
+        except Stopped:
+            raise
+        except WorkerDied as e:
+            if JOB["stop"]:
+                raise Stopped()
+            last = e
+            log("speech worker died while rendering chapter %s (attempt %d): %s" % (num, attempt, e))
+            _stop_worker()
+            continue
+        if resp.get("ok"):
+            fresh = bool(resp.get("fresh"))
+            if fresh:
+                _WORKER["fresh"] = int(_WORKER.get("fresh") or 0) + 1
+                if _WORKER["fresh"] >= WORKER_RESTART_EVERY:
+                    log("restarting speech worker after %d rendered chapters" % _WORKER["fresh"])
+                    _stop_worker()
+            return Path(resp["path"]), float(resp["seconds"]), resp.get("title") or "", fresh
+        last = RuntimeError(resp.get("error") or "speech worker failed")
+        if resp.get("trace"):
+            try:
+                P.log_event(resp["trace"])
+            except Exception:
+                pass
+        if resp.get("memory"):
+            log("memory error in speech worker on chapter %s (attempt %d): %s" % (num, attempt, last))
+            _stop_worker()
+            continue
+        raise last
+    raise MemoryProblem(MEMORY_MESSAGE)
+
+
+atexit.register(_stop_worker)

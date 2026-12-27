@@ -9,6 +9,11 @@ import sys
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+if "--audiobook-worker" in sys.argv:
+    # 1.5.8: packaged speech worker. Do not import the launcher or start the app.
+    import audiobook
+    raise SystemExit(audiobook.worker_main() or 0)
+
 import desktop_entry
 
 if __name__ == "__main__":

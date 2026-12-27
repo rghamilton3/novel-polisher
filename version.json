@@ -1,9 +1,9 @@
 {
-  "version": "1.5.7",
-  "tag": "v1.5.7",
-  "released": "2026-12-24",
+  "version": "1.5.8",
+  "tag": "v1.5.8",
+  "released": "2026-12-27",
   "notes": [
-    "Sleep timer in the Listen tab and the audiobook player: choose 15, 30, 45, 60 or 90 minutes or End of chapter. The countdown only runs while playing, the sound fades near the end, and playback stops when the time is up."
+    "Audiobook export generates speech in a separate process and restarts that process every 8 newly rendered chapters, so memory used by the speech engine is released. Finished chapter audio stays cached, so a stopped or failed export continues where it stopped. If the computer still runs low on memory, the chapter is retried once with a fresh speech process; if that fails too, the export says that progress is saved."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
