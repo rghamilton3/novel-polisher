@@ -148,6 +148,19 @@ def api_audio(bid, i):
     return send_file(str(path), mimetype="audio/mp4", conditional=True, max_age=0)
 
 
+@bp.get("/api/player/download/<bid>/<int:i>")
+def api_download(bid, i):
+    """Save one volume (.m4b) to the phone. Streamed from disk; same PIN and home-network guard as streaming."""
+    b = _book(bid)
+    if i < 0 or i >= len(b["volumes"]):
+        abort(404)
+    path = Path(b["folder"]) / b["volumes"][i]["file"]
+    if not path.is_file():
+        abort(404)
+    return send_file(str(path), mimetype="audio/mp4", as_attachment=True, download_name=path.name,
+                     conditional=True, max_age=0)
+
+
 @bp.get("/api/player/cover/<bid>")
 def api_cover(bid):
     b = _book(bid)
@@ -252,11 +265,154 @@ def open_window(url):
         return False
 
 
+
+# ---------------------------------------------------------------- phone addresses
+# The QR code and the phone links use the first address of phone_ips(). local_ips() sorts addresses as text, so a VPN
+# address such as 10.x comes before the home Wi-Fi address 192.168.x, and the phone cannot reach the VPN address.
+# phone_ips() keeps only addresses of physical Wi-Fi and Ethernet adapters, so VPN and other virtual adapters are left
+# out even when the home network itself uses 10.x or 172.16-31.x. It is read again on every status request, so turning
+# the VPN on or off shows up without restarting. lan_logs.local_ips() is unchanged.
+_NCF_VIRTUAL = 0x1
+_NCF_PHYSICAL = 0x4
+_IF_TYPE_ETHERNET = 6
+_IF_TYPE_WIFI = 71
+_IF_OPER_UP = 1
+
+
+def _ipv4_from_sockaddr(ptr, length):
+    import ctypes
+    if not ptr or length < 8:
+        return ""
+    if ctypes.c_ushort.from_address(ptr).value != 2:      # AF_INET
+        return ""
+    b = (ctypes.c_ubyte * 4).from_address(ptr + 4)
+    return ".".join(str(x) for x in b)
+
+
+def _adapter_characteristics():
+    """NetCfgInstanceId (the adapter GUID) -> Characteristics, from the Windows network adapter class key."""
+    import winreg
+    found = {}
+    base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as key:
+        i = 0
+        while True:
+            try:
+                sub = winreg.EnumKey(key, i)
+            except OSError:
+                break
+            i += 1
+            try:
+                with winreg.OpenKey(key, sub) as sk:
+                    guid = str(winreg.QueryValueEx(sk, "NetCfgInstanceId")[0]).upper()
+                    chars = int(winreg.QueryValueEx(sk, "Characteristics")[0])
+            except (OSError, ValueError, TypeError):
+                continue
+            found[guid] = chars
+    return found
+
+
+def _windows_lan_adapters():
+    """[(metric, has_gateway, [ipv4, ...]), ...] for physical Wi-Fi and Ethernet adapters that are up."""
+    import ctypes
+
+    class _SA(ctypes.Structure):
+        _fields_ = [("lpSockaddr", ctypes.c_void_p), ("iSockaddrLength", ctypes.c_int)]
+
+    class _U(ctypes.Union):
+        _fields_ = [("Alignment", ctypes.c_ulonglong), ("Length", ctypes.c_ulong)]
+
+    class _AA(ctypes.Structure):
+        pass
+    _AA._fields_ = [
+        ("u", _U), ("Next", ctypes.POINTER(_AA)), ("AdapterName", ctypes.c_char_p),
+        ("FirstUnicastAddress", ctypes.c_void_p), ("FirstAnycastAddress", ctypes.c_void_p),
+        ("FirstMulticastAddress", ctypes.c_void_p), ("FirstDnsServerAddress", ctypes.c_void_p),
+        ("DnsSuffix", ctypes.c_wchar_p), ("Description", ctypes.c_wchar_p), ("FriendlyName", ctypes.c_wchar_p),
+        ("PhysicalAddress", ctypes.c_ubyte * 8), ("PhysicalAddressLength", ctypes.c_ulong),
+        ("Flags", ctypes.c_ulong), ("Mtu", ctypes.c_ulong), ("IfType", ctypes.c_ulong),
+        ("OperStatus", ctypes.c_int), ("Ipv6IfIndex", ctypes.c_ulong), ("ZoneIndices", ctypes.c_ulong * 16),
+        ("FirstPrefix", ctypes.c_void_p),
+        ("TransmitLinkSpeed", ctypes.c_ulonglong), ("ReceiveLinkSpeed", ctypes.c_ulonglong),
+        ("FirstWinsServerAddress", ctypes.c_void_p), ("FirstGatewayAddress", ctypes.c_void_p),
+        ("Ipv4Metric", ctypes.c_ulong), ("Ipv6Metric", ctypes.c_ulong),
+    ]
+
+    class _UA(ctypes.Structure):
+        pass
+    _UA._fields_ = [("u", _U), ("Next", ctypes.POINTER(_UA)), ("Address", _SA)]
+
+    class _GA(ctypes.Structure):
+        pass
+    _GA._fields_ = [("u", _U), ("Next", ctypes.POINTER(_GA)), ("Address", _SA)]
+
+    chars = _adapter_characteristics()
+    iphlpapi = ctypes.WinDLL("iphlpapi")
+    flags = 0x0080                                   # GAA_FLAG_INCLUDE_GATEWAYS
+    size = ctypes.c_ulong(0)
+    iphlpapi.GetAdaptersAddresses(2, flags, None, None, ctypes.byref(size))
+    buf = ctypes.create_string_buffer(max(size.value, 15000))
+    size = ctypes.c_ulong(len(buf))
+    if iphlpapi.GetAdaptersAddresses(2, flags, None, buf, ctypes.byref(size)) != 0:
+        raise OSError("GetAdaptersAddresses failed")
+    out = []
+    p = ctypes.cast(buf, ctypes.POINTER(_AA))
+    seen = 0
+    while p and seen < 256:
+        seen += 1
+        a = p.contents
+        p = a.Next
+        if a.OperStatus != _IF_OPER_UP or a.IfType not in (_IF_TYPE_ETHERNET, _IF_TYPE_WIFI):
+            continue
+        guid = (a.AdapterName or b"").decode("ascii", "ignore").upper()
+        c = chars.get(guid)
+        if c is None or not (c & _NCF_PHYSICAL) or (c & _NCF_VIRTUAL):
+            continue
+        ips = []
+        q = ctypes.cast(a.FirstUnicastAddress, ctypes.POINTER(_UA)) if a.FirstUnicastAddress else None
+        n = 0
+        while q and n < 32:
+            n += 1
+            ip = _ipv4_from_sockaddr(q.contents.Address.lpSockaddr, q.contents.Address.iSockaddrLength)
+            if ip and LAN.is_private(ip) and not ip.startswith("127.") and not ip.startswith("169.254."):
+                ips.append(ip)
+            q = q.contents.Next
+        if not ips:
+            continue
+        has_gw = False
+        g = ctypes.cast(a.FirstGatewayAddress, ctypes.POINTER(_GA)) if a.FirstGatewayAddress else None
+        n = 0
+        while g and n < 16:
+            n += 1
+            gw = _ipv4_from_sockaddr(g.contents.Address.lpSockaddr, g.contents.Address.iSockaddrLength)
+            if gw and gw != "0.0.0.0":
+                has_gw = True
+            g = g.contents.Next
+        out.append((0 if has_gw else 1, int(a.Ipv4Metric), ips))
+    out.sort(key=lambda row: (row[0], row[1]))
+    return out
+
+
+def phone_ips():
+    """Private IPv4 addresses a phone on the home network can use, best first. VPN addresses are left out."""
+    if os.name == "nt":
+        try:
+            ips = []
+            for _gw, _metric, found in _windows_lan_adapters():
+                for ip in found:
+                    if ip not in ips:
+                        ips.append(ip)
+            return ips
+        except Exception:
+            return []
+    return [ip for ip in LAN.local_ips() if not ip.startswith("169.254.")]
+
+
 # ---------------------------------------------------------------- phone server
 def phone_status():
     s = load_settings()
     running = _SRV["srv"] is not None
-    urls = ["http://%s:%d/" % (ip, PHONE_PORT) for ip in LAN.local_ips()] if running else []
+    urls = ["http://%s:%d/" % (ip, PHONE_PORT) for ip in phone_ips()] if running else []
     return {"on": bool(s.get("phone")), "running": running, "pin": s.get("pin") if running else "",
             "urls": urls, "port": PHONE_PORT, "error": _SRV["error"]}
 

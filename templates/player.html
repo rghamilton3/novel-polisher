@@ -14,6 +14,7 @@ button, select, input { font:inherit; color:var(--text); background:var(--panel2
 button { cursor:pointer; }
 button.big { font-size:22px; min-width:64px; padding:8px 12px; }
 button.play { background:#2f4f9e; border-color:#3f63bf; min-width:86px; }
+a.dl { display:inline-block; margin:4px; padding:6px 10px; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:6px; text-decoration:none; }
 main { padding:12px 14px; max-width:720px; margin:0 auto; }
 .muted { color:var(--dim); }
 .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:12px; }
@@ -68,6 +69,9 @@ main { padding:12px 14px; max-width:720px; margin:0 auto; }
     </div>
     <div id="sync" class="muted" style="font-size:.85em;text-align:center"></div>
     <div id="chs" class="chs"></div>
+    {% if phone %}
+    <div id="dlBox" class="row" style="margin-top:12px;justify-content:center"></div>
+    {% endif %}
   </div>
   {% if not phone %}
   <div class="card">
@@ -127,7 +131,20 @@ main { padding:12px 14px; max-width:720px; margin:0 auto; }
     $("vTitle").textContent = v ? v.label + (vols().length > 1 ? "  (file " + (i + 1) + " of " + vols().length + ")" : "") : "";
     var go = function () { au.removeEventListener("loadedmetadata", go); if (t) au.currentTime = Math.min(t, (au.duration || t + 1) - 0.5); au.playbackRate = parseFloat($("speed").value) || 1; if (play) au.play(); renderChs(); };
     au.addEventListener("loadedmetadata", go);
-    renderChs(); media();
+    renderChs(); media(); renderDownloads();
+  }
+  function renderDownloads() {
+    if (!PHONE) return;
+    var box = $("dlBox");
+    if (!box) return;
+    if (!P.book || P.local) { box.innerHTML = ""; return; }
+    var vs = vols();
+    box.innerHTML = vs.map(function (v, i) {
+      var label = vs.length > 1 ? ("Download volume " + (i + 1) + (v.label ? ": " + v.label : "")) : "Download audiobook";
+      if (vs.length > 1 && i === P.vol) label += " (this volume)";
+      var href = "/api/player/download/" + encodeURIComponent(P.book.id) + "/" + i;
+      return "<a class='dl' href='" + href + "' download>" + esc(label) + "</a>";
+    }).join("");
   }
   function renderChs() {
     var html = "";

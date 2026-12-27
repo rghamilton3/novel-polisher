@@ -1,9 +1,10 @@
 {
-  "version": "1.5.8",
-  "tag": "v1.5.8",
+  "version": "1.5.9",
+  "tag": "v1.5.9",
   "released": "2026-12-27",
   "notes": [
-    "Audiobook export generates speech in a separate process and restarts that process every 8 newly rendered chapters, so memory used by the speech engine is released. Finished chapter audio stays cached, so a stopped or failed export continues where it stopped. If the computer still runs low on memory, the chapter is retried once with a fresh speech process; if that fails too, the export says that progress is saved."
+    "The phone player's QR code and links now use the PC's home Wi-Fi or Ethernet address instead of a VPN address, so a phone on the same home network can connect while a VPN is on.",
+    "The phone player has download links that save the current audiobook to the phone, so it can be played offline in another audiobook app. If the audiobook has several volumes, each volume has its own download link."
   ],
   "exe": {
     "_about": "Release files for portable installs: https://github.com/<repo>/releases/download/<tag>/<name>. Updater.exe picks listen or plain to match the install and checks size + sha256.",
