@@ -18,7 +18,7 @@ One codebase for both kinds of install:
 Downloads over https never switch certificate checking off: Python's default certificates first, then Windows' own check
 (truststore) and the bundled certifi certificates; file downloads that still fail are done by Windows' curl.exe.
 
-Started by update_and_run.bat. On start it:
+Started by update_and_run.bat (Linux: update_and_run.sh). On start it:
   1. reads update_settings.json (mode: "ask" | "auto" | "off"; created with defaults if missing),
   2. checks version.json on GitHub (no login, short timeout; continues offline if unreachable),
   3. if a newer version exists: shows what is new, downloads that version's zip, backs up the
@@ -60,6 +60,9 @@ from pathlib import Path
 
 FROZEN = bool(getattr(sys, "frozen", False))
 EXE_NAME = "NovelPolisher.exe"
+WINDOWS = os.name == "nt"
+CURL = "Windows curl.exe" if WINDOWS else "curl"      # name used in messages
+CERTS = "Windows certificates" if WINDOWS else "system certificates"
 
 
 def set_app_dir(d):
@@ -205,8 +208,8 @@ def _contexts():
     if NET["ctx"] is not None:
         done.add(NET["name"])
         yield NET["name"], NET["ctx"]
-    for name, make in (("Windows certificates", ssl.create_default_context),
-                       ("Windows certificate check (truststore)", _truststore_ctx),
+    for name, make in ((CERTS, ssl.create_default_context),
+                       (CERTS + " (truststore)", _truststore_ctx),
                        ("bundled certifi certificates", _certifi_ctx)):
         if name in done:
             continue
@@ -260,6 +263,9 @@ def urlopen_safe(req, timeout=30):
 
 
 def curl_path():
+    if not WINDOWS:
+        w = shutil.which("curl")
+        return Path(w) if w else None
     root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
     p = Path(root) / "System32" / "curl.exe"
     return p if p.is_file() else None
@@ -270,7 +276,7 @@ def curl_download(url, dst, size=0, progress=None, resume=False, max_time=0, con
     progress(bytes_so_far) is called while it runs. Raises OSError with curl's message if it fails."""
     exe = curl_path()
     if exe is None:
-        raise OSError("curl.exe was not found on this PC (it comes with Windows 10 and 11)")
+        raise OSError("curl was not found on this PC" + (" (it comes with Windows 10 and 11)" if WINDOWS else ""))
     dst = Path(dst)
     if not resume:
         try:
@@ -298,7 +304,7 @@ def curl_download(url, dst, size=0, progress=None, resume=False, max_time=0, con
     err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
     p.stderr.close()
     if p.returncode != 0:
-        raise OSError("curl.exe failed (code %d): %s" % (p.returncode, err or "no message"))
+        raise OSError("curl failed (code %d): %s" % (p.returncode, err or "no message"))
     return dst.stat().st_size if dst.exists() else 0
 
 
@@ -310,16 +316,16 @@ def http_get(url, timeout, limit=MAX_ZIP_BYTES):
     except Exception as e:
         if not (url.lower().startswith("https:") and is_ssl_failure(e)):
             raise
-        log("Secure download of %s failed (%s) - trying Windows curl.exe." % (url, short(e)))
+        log("Secure download of %s failed (%s) - trying %s." % (url, short(e), CURL))
         fd, tmp = tempfile.mkstemp(suffix=".download")
         os.close(fd)
         try:
             curl_download(url, tmp, max_time=max(10, int(timeout) * 4), connect_timeout=max(5, int(timeout)))
             with open(tmp, "rb") as f:
                 data = f.read(limit + 1)
-            NET["method"] = "Windows curl.exe"
+            NET["method"] = CURL
         except Exception as e2:
-            raise RuntimeError("%s (Windows curl.exe also failed: %s)" % (short(e), short(e2)))
+            raise RuntimeError("%s (%s also failed: %s)" % (short(e), CURL, short(e2)))
         finally:
             try:
                 os.unlink(tmp)
@@ -337,7 +343,16 @@ def current_version():
 
 def app_mutex_exists(port):
     """True while the running app holds its single-instance mutex (desktop_entry._claim_single_instance)."""
-    if os.name != "nt":
+    if not WINDOWS:
+        try:
+            import fcntl
+            path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or str(Path.home()), ".novel-polisher-%d.lock" % port)
+            with open(path) as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except (ImportError, OSError):
+            pass
         return False
     try:
         import ctypes
@@ -556,6 +571,8 @@ def atomic_write(dst, data):
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".updating")
     tmp.write_bytes(data)
+    if dst.suffix == ".sh":
+        tmp.chmod(0o755)        # the zip reader does not keep the "executable" mark
     os.replace(tmp, dst)
 
 
@@ -698,13 +715,13 @@ def download_asset(url, dst, size, sha, timeout=30, progress=None):
                 raise
             log("Download through Python failed: %s" % short(e))
             unlink()
-            NET["method"] = "Windows curl.exe"
-            log("Trying Windows' own curl.exe instead ...")
+            NET["method"] = CURL
+            log("Trying %s instead ..." % CURL)
             try:
                 got = curl_download(url, dst, size, progress=tick)
             except Exception as e2:
                 NET["method"] = ""
-                raise RuntimeError("Python: %s | Windows curl.exe: %s" % (short(e), short(e2)))
+                raise RuntimeError("Python: %s | %s: %s" % (short(e), CURL, short(e2)))
         if not progress:
             print(" " * 60, end="\r")
         got = dst.stat().st_size
@@ -792,7 +809,7 @@ def exe_update(args, settings, manifest, new):
         log("To update by hand: open %s , download %s and put it in %s as %s." % (page, asset["name"], APP_DIR, EXE_NAME))
         U("error", "Could not download the new program (%s) - starting the version you have." % short(e, 300),
           links=[{"label": "Open the release page to download it yourself", "url": page}],
-          lines=["Tried: Python with the Windows certificates, the bundled certificates, and Windows' curl.exe.",
+          lines=["Tried: Python with the %s, the bundled certificates, and %s." % (CERTS, CURL),
                  "By hand: download %s from the release page, close Novel Polisher, and save it in %s named %s (replace the old one)." % (asset["name"], APP_DIR, EXE_NAME)] + notes)
         return
 
@@ -1211,8 +1228,30 @@ def find_ollama_exe():
     return None
 
 
+def start_ollama_service():
+    """Linux: start the ollama system service if there is one (the desktop may ask for the password).
+    Returns None when there is no such service, "" when it was started, else an error text. "ollama serve" is not used
+    then: it would run as this user, with another model folder than the service."""
+    ctl = shutil.which("systemctl")
+    if WINDOWS or not ctl:
+        return None
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL}
+    try:
+        if subprocess.run([ctl, "cat", "ollama.service"], stderr=subprocess.DEVNULL, timeout=10, **quiet).returncode != 0:
+            return None
+        r = subprocess.run([ctl, "start", "ollama.service"], stderr=subprocess.PIPE, timeout=120, **quiet)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "%s. Run this in a terminal: sudo systemctl start ollama" % e
+    if r.returncode == 0:
+        return ""
+    return "The Ollama service could not be started. Run this in a terminal: sudo systemctl start ollama"
+
+
 def start_ollama(exe):
     """Start the Ollama tray app (or 'ollama serve') without a window. Returns an error text or ''."""
+    service = start_ollama_service()
+    if service is not None:
+        return service
     app_exe = exe.with_name("ollama app.exe")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
     try:
@@ -1220,6 +1259,7 @@ def start_ollama(exe):
             subprocess.Popen([str(app_exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
         else:
             subprocess.Popen([str(exe), "serve"], cwd=str(exe.parent), creationflags=flags, close_fds=True,
+                             start_new_session=not WINDOWS,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return ""
     except OSError as e:
@@ -1230,6 +1270,7 @@ def step_ollama(url):
     step("ollama", "running", "Looking for Ollama at %s ..." % url)
     local = is_local_url(url)
     first = True
+    problem = ""
     while True:
         try:
             tags = ollama_tags(url)
@@ -1243,11 +1284,14 @@ def step_ollama(url):
         if exe:
             buttons.insert(0, {"id": "start_ollama", "label": "Start Ollama", "kind": "primary"})
             step("ollama", "wait", "Ollama is installed but not running.", buttons=buttons,
-                 lines=["Click \"Start Ollama\" (or open Ollama from the Start menu). This page continues by itself."])
+                 lines=([problem] if problem else []) + ["Click \"Start Ollama\"%s. This page continues by itself."
+                                                     % (" (or open Ollama from the Start menu)" if WINDOWS else "")])
         elif local:
             step("ollama", "wait", "Ollama is not installed yet.", buttons=buttons,
                  links=[{"label": "Download Ollama", "url": OLLAMA_DOWNLOAD}],
-                 lines=["1. Click \"Download Ollama\" and run the installer.",
+                 lines=["1. Click \"Download Ollama\" and follow the Linux instructions there.",
+                        "2. Come back to this page - it notices within a few seconds once Ollama runs."] if not WINDOWS else
+                       ["1. Click \"Download Ollama\" and run the installer.",
                         "2. When it finishes, Ollama starts by itself (or open it from the Start menu).",
                         "3. Come back to this page - it notices within a few seconds."])
         else:
@@ -1261,9 +1305,10 @@ def step_ollama(url):
             step("ollama", "skip", "Skipped - Ollama is needed before anything can be polished.")
             return None
         if a == "start_ollama" and exe:
-            err = start_ollama(exe)
-            if err:
-                log("Could not start Ollama: %s" % err)
+            problem = start_ollama(exe)
+            if problem:
+                log("Could not start Ollama: %s" % problem)
+                continue
             step("ollama", "running", "Starting Ollama ...")
             time.sleep(4)
 
@@ -1506,13 +1551,13 @@ def download_part(url, dst, size, on_progress):
             if not can_use_curl(e):
                 raise
             log("Download through Python failed: %s" % short(e))
-            log("Trying Windows' own curl.exe instead ...")
-            NET["method"] = "Windows curl.exe"
+            log("Trying %s instead ..." % CURL)
+            NET["method"] = CURL
             try:
                 curl_download(url, part, size, progress=on_progress, resume=part.is_file() and part.stat().st_size > 0)
             except Exception as e2:
                 NET["method"] = ""
-                raise RuntimeError("Python: %s | Windows curl.exe: %s" % (short(e), short(e2)))
+                raise RuntimeError("Python: %s | %s: %s" % (short(e), CURL, short(e2)))
     final = part.stat().st_size if part.is_file() else 0
     if final != size:
         try:
@@ -1568,7 +1613,7 @@ def step_voice(mode, settings):
                  buttons=[{"id": "voice_retry", "label": "Retry", "kind": "primary"},
                           {"id": "voice_skip", "label": "Skip for now", "kind": "ghost"}],
                  links=[{"label": "Open the download page (to download by hand)", "url": VOICE_PAGE}],
-                 lines=["Tried: Python with the Windows certificates, the bundled certificates, and Windows' curl.exe.",
+                 lines=["Tried: Python with the %s, the bundled certificates, and %s." % (CERTS, CURL),
                         "By hand: download %s from that page and save %s in %s, then press Retry." % (", ".join(missing), "them" if len(missing) > 1 else "it", tdir)])
             ACT.clear(["voice_retry", "voice_skip"])
             if ACT.wait(["voice_retry", "voice_skip"]) == "voice_skip":
@@ -1594,7 +1639,7 @@ def launch_polisher(mode, port, quiet_browser):
     pyw = exe.with_name("pythonw.exe")
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return subprocess.Popen([str(pyw if pyw.exists() else exe), str(APP_DIR / "app.py")], cwd=str(APP_DIR), env=env,
-                            creationflags=flags, close_fds=True,
+                            creationflags=flags, close_fds=True, start_new_session=not WINDOWS,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1610,7 +1655,7 @@ def step_start(mode, port):
     t0 = time.time()
     while not port_in_use(port):
         if proc.poll() is not None:
-            step("start", "error", "Novel Polisher closed right after starting (see polisher.log next to NovelPolisher.exe for the reason).")
+            step("start", "error", "Novel Polisher closed right after starting (see polisher.log in the Novel Polisher folder for the reason).")
             return proc
         if time.time() - t0 > 180:
             step("start", "error", "Novel Polisher did not answer on port %d after 3 minutes." % port)
@@ -1674,7 +1719,9 @@ def run_gui(args, settings, mode, port):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = "http://127.0.0.1:%d/" % srv.server_address[1]
     try:
-        opened = webbrowser.open(url)
+        # Linux without a graphical session: use the terminal instead of a text browser
+        desktop = not sys.platform.startswith("linux") or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        opened = bool(desktop) and webbrowser.open(url)
     except Exception:
         opened = False
     if not opened:
@@ -1850,7 +1897,8 @@ def main():
         log("Novel Polisher already seems to be open (port %d is in use), so nothing is updated or started now." % port)
         try:
             webbrowser.open("http://127.0.0.1:%d" % port)
-            log("Opened it in the browser. To update, quit Novel Polisher first (right-click its icon by the clock, then Quit).")
+            log("Opened it in the browser. To update, quit Novel Polisher first (%s)."
+                % ("right-click its icon by the clock, then Quit" if WINDOWS else "the Quit button on its page"))
             if FROZEN:
                 time.sleep(4)
         except Exception:
@@ -1875,7 +1923,7 @@ def main():
             log("Updater problem: %s. Starting the version you have." % e)
     has_voice = (APP_DIR / "tts_models" / "kokoro-v1.0.onnx").exists()
     if not has_voice and ((APP_DIR / "listen.py").exists() if mode == "source" else detect_variant(settings)[0] == "listen"):
-        log("Note: the Listen tab's voice model (tts_models\\kokoro-v1.0.onnx + voices-v1.0.bin) is not installed. "
+        log("Note: the Listen tab's voice model (tts_models/kokoro-v1.0.onnx + voices-v1.0.bin) is not installed. "
             "Start without --console to download it from the setup page.")
     if args.dry_run or args.check or args.no_start:
         return 0

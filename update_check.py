@@ -177,7 +177,7 @@ def find_launcher():
     script = home / "updater.py"
     if not script.is_file():
         return (None, "updater.py was not found in %s" % home)
-    cands = [home / "listen_env" / "Scripts" / "pythonw.exe", Path(sys.executable).with_name("pythonw.exe")]
+    cands = [home / "listen_env" / "bin" / "python", home / "listen_env" / "Scripts" / "pythonw.exe", Path(sys.executable).with_name("pythonw.exe")]
     py = next((c for c in cands if c.is_file()), Path(sys.executable))
     return ([str(py), str(script)], "source")
 
@@ -188,6 +188,7 @@ def launch_updater():
         raise RuntimeError(kind)
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(cmd + ["--from-app", "--install"], cwd=str(P.APP_DIR), creationflags=flags, close_fds=True,
+                     start_new_session=os.name != "nt",       # keeps running when the terminal of this app is closed
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with _LOCK:
         STATE["installing"] = True

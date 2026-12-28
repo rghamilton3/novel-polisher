@@ -1,3 +1,5 @@
 # Windows batch files must keep CRLF line endings, also in GitHub's zip downloads
 *.bat text eol=crlf
 *.cmd text eol=crlf
+# Linux scripts must keep LF line endings
+*.sh text eol=lf

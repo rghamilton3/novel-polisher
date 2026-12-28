@@ -34,6 +34,7 @@ FFMPEG_URL = "https://github.com/GyanD/codexffmpeg/releases/download/8.1/ffmpeg-
 FFMPEG_ZIP_SIZE = 108771139
 FFMPEG_ZIP_SHA256 = "8748283d821613d930b0e7be685aaa9df4ca6f0ad4d0c42fd02622b3623463c6"
 FFMPEG_MEMBER = "ffmpeg-8.1-essentials_build/bin/ffmpeg.exe"
+FFMPEG_HINT = "ffmpeg was not found - install it with your package manager (for example: sudo apt install ffmpeg)"
 SR = 24000
 BITRATE = "64k"
 CACHE_VERSION = 1
@@ -116,7 +117,7 @@ def _download(url, dest):
 def install_ffmpeg():
     """Download the pinned ffmpeg zip once, check size + sha256, keep only ffmpeg.exe in tools/."""
     if os.name != "nt":
-        raise RuntimeError("ffmpeg was not found - install it with your package manager (for example: apt install ffmpeg)")
+        raise RuntimeError(FFMPEG_HINT)
     td = tools_dir()
     td.mkdir(parents=True, exist_ok=True)
     part = td / "ffmpeg-download.zip.part"
@@ -179,7 +180,8 @@ def availability():
     st = L.engine_status()
     if not st.get("ok"):
         return {"ok": False, "reason": "engine", "error": st.get("error") or "the speech engine is not ready"}
-    return {"ok": True, "ffmpeg": bool(find_ffmpeg()), "ffmpeg_download_mb": FFMPEG_ZIP_SIZE // (1024 * 1024)}
+    return {"ok": True, "ffmpeg": bool(find_ffmpeg()), "ffmpeg_download_mb": FFMPEG_ZIP_SIZE // (1024 * 1024),
+            "ffmpeg_hint": "" if os.name == "nt" else FFMPEG_HINT}
 
 
 def safe_name(s, n=80):
@@ -383,6 +385,8 @@ def start(slug, ch_from=None, ch_to=None, per_vol=PER_VOL_DEFAULT, allow_downloa
     av = availability()
     if not av["ok"]:
         raise RuntimeError(av["error"])
+    if not find_ffmpeg() and os.name != "nt":
+        raise RuntimeError(FFMPEG_HINT)
     if not find_ffmpeg() and not allow_download:
         raise RuntimeError("ffmpeg_needed")
     per_vol = max(1, min(int(per_vol or PER_VOL_DEFAULT), 2000))
@@ -588,11 +592,7 @@ def _prepare_worker_paths():
 
 def _pid_alive(pid):
     if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
+        return os.getppid() == int(pid)     # the worker is a direct child; it gets another parent when that one ends
     import ctypes
     SYNCHRONIZE = 0x00100000
     h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))

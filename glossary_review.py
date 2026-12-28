@@ -1906,6 +1906,25 @@ def _is_local(url):
     return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
+def start_ollama_service():
+    """Linux: start the ollama system service if there is one (the desktop may ask for the password).
+    Returns None when there is no such service, "" when it was started, else an error text. "ollama serve" is not used
+    then: it would run as this user, with another model folder than the service."""
+    ctl = shutil.which("systemctl")
+    if os.name == "nt" or not ctl:
+        return None
+    quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL}
+    try:
+        if subprocess.run([ctl, "cat", "ollama.service"], stderr=subprocess.DEVNULL, timeout=10, **quiet).returncode != 0:
+            return None
+        r = subprocess.run([ctl, "start", "ollama.service"], stderr=subprocess.PIPE, timeout=120, **quiet)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "%s. Run this in a terminal: sudo systemctl start ollama" % e
+    if r.returncode == 0:
+        return ""
+    return "The Ollama service could not be started. Run this in a terminal: sudo systemctl start ollama"
+
+
 def start_ollama(slug=None):
     url = _url_for(slug)
     if _tags(url) is not None:
@@ -1917,10 +1936,16 @@ def start_ollama(slug=None):
         raise RuntimeError("Ollama is not installed on this PC.")
     app_exe = exe.with_name("ollama app.exe")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    if app_exe.is_file():
+    service = start_ollama_service()
+    if service:
+        raise RuntimeError(service)
+    if service == "":
+        pass
+    elif app_exe.is_file():
         subprocess.Popen([str(app_exe)], cwd=str(exe.parent), creationflags=flags, close_fds=True)
     else:
         subprocess.Popen([str(exe), "serve"], cwd=str(exe.parent), creationflags=flags, close_fds=True,
+                         start_new_session=os.name != "nt",
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(40):
         time.sleep(0.5)

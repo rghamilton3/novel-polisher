@@ -10,10 +10,14 @@ background and shows a small icon by the clock (tray) with "Open Novel Polisher"
 Closing the browser tab does not stop it; "Quit" on the tray icon does.
 Output goes to polisher.log next to the .exe, and fatal startup errors are shown in a message box.
 Starting it a second time while it is already running just opens the page in the browser again.
+
+On Linux there is no tray icon: the program runs in the terminal it was started from (Ctrl+C stops it) or, when the
+launcher (updater.py) started it, in the background. The "Quit" button on the page stops it in both cases.
 """
 import ctypes
 import io
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -178,10 +182,28 @@ def _log_hint():
 
 
 # ---------------------------------------------------------------- one instance only
+def lock_path(port):
+    """Lock file of the running app (not used on Windows). updater.app_mutex_exists looks at the same file."""
+    base = os.environ.get("XDG_RUNTIME_DIR") or str(Path.home())
+    return os.path.join(base, ".novel-polisher-%d.lock" % port)
+
+
 def _claim_single_instance(port):
-    """Windows named mutex: True if this is the first instance, False if another one is already starting/running."""
+    """True if this is the first instance, False if another one is already starting/running.
+    Windows: a named mutex. Elsewhere: a locked file, which the system releases when the process ends."""
     global _MUTEX
     if os.name != "nt":
+        try:
+            import fcntl
+            f = open(lock_path(port), "a")
+        except (ImportError, OSError):
+            return True
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return False
+        _MUTEX = f              # keep it open: closing the file releases the lock
         return True
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -216,7 +238,14 @@ def _answers_as_polisher(port):
         return False
 
 
+def has_desktop():
+    """False on a Linux machine without a graphical session (a server, ssh), where no browser window can open."""
+    return not sys.platform.startswith("linux") or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 def _open_page(url):
+    if not has_desktop():
+        return
     try:
         webbrowser.open(url)
     except Exception:
@@ -569,7 +598,8 @@ def main():
         if not first:
             # another instance holds the mutex but never opened the port
             raise OSError("Novel Polisher seems to be starting already, but it does not answer on port %d. "
-                          "Wait a moment and try again, or end NovelPolisher.exe in Task Manager." % port)
+                          "Wait a moment and try again, or end %s." % (
+                              port, "NovelPolisher.exe in Task Manager" if os.name == "nt" else "its python process"))
 
     for d in (P.PROJECTS_DIR, P.EXPORTS_DIR, P.UPLOADS_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -612,9 +642,13 @@ def main():
             _say("Phone player could not start: %s" % e)
     except Exception:
         _say("Update check could not start:\n" + traceback.format_exc())
-    _say("Novel Polisher is running at %s. It shows an icon by the clock; right-click it to open or quit." % url)
+    if os.name == "nt":
+        _say("Novel Polisher is running at %s. It shows an icon by the clock; right-click it to open or quit." % url)
+    else:
+        _say("Novel Polisher is running at %s. Stop it with the Quit button on the page%s." % (
+            url, "" if os.environ.get("POLISHER_BACKGROUND") == "1" else " or Ctrl+C"))
 
-    background = FROZEN or os.environ.get("POLISHER_BACKGROUND") == "1" or sys.stdout is None or \
+    background = os.name != "nt" or FROZEN or os.environ.get("POLISHER_BACKGROUND") == "1" or sys.stdout is None or \
         Path(sys.executable).name.lower().startswith("pythonw")
     if background and not os.environ.get("POLISHER_NO_BROWSER"):      # the launcher's setup page opens the browser itself
         threading.Timer(1.0, lambda: _open_page(url)).start()
@@ -630,12 +664,18 @@ def main():
             pass
 
     if not _run_tray(url, stop_server):
-        # no tray: keep serving until the process is ended
+        # no tray: keep serving until Quit on the page, Ctrl+C or "kill" (SIGTERM, also sent at logout)
+        def on_signal(signum, frame):
+            raise KeyboardInterrupt
+        for name in ("SIGTERM", "SIGHUP"):
+            if os.name != "nt" and hasattr(signal, name):
+                signal.signal(getattr(signal, name), on_signal)
         try:
             while srv_thread.is_alive():
                 time.sleep(1)
         except KeyboardInterrupt:
-            pass
+            _say("Stopping ...")
+        stop_jobs_for_quit()
         stop_server()
     else:
         stop_jobs_for_quit()

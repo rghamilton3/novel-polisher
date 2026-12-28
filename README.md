@@ -6,7 +6,7 @@ The **Listen** tab reads polished chapters aloud with offline text-to-speech (Ko
 
 ## Requirements
 
-- Windows with Python 3.10 or newer
+- Windows with Python 3.10 or newer, or Linux with Python 3.11 to 3.14 (see [Linux](#linux))
 - Ollama running locally (default `http://127.0.0.1:11434`) with a model pulled
 - For the Listen tab: the `kokoro-onnx` package and its dependencies, plus the voice model (see below)
 
@@ -21,6 +21,13 @@ python app.py
 Then open <http://127.0.0.1:5050> in your browser. If `listen_env` exists next to `app.py`, `run.bat` uses that Python.
 
 Books, progress, glossaries and settings are saved in `projects/`, uploaded EPUBs in `uploads/`, and exported EPUBs in `exports/`. These folders are created automatically and are not part of this repository. Prompts and default settings live in `prompts.json`.
+
+## Linux
+
+1. Install [Ollama](https://ollama.com/download/linux). To use Ollama on another computer instead, set `ollama_url` at the top of `prompts.json` (for example `http://192.168.1.20:11434`) before adding books; each book keeps the address it was created with.
+2. Run `./update_and_run.sh`. The first start creates `listen_env/` and installs the Python packages there (`setup_linux.sh`). A setup page then offers to download the language model, and starts Novel Polisher in the background.
+
+`./run.sh` skips the setup page and runs Novel Polisher in the terminal. There is no tray icon on Linux: stop it with the **Quit** button on the page, or with Ctrl+C when it runs in the terminal. For the Listen tab and audiobook export, run `./setup_linux.sh --listen` and install `ffmpeg` from your package manager. To use a certain Python: `PYTHON=/usr/bin/python3.13 ./setup_linux.sh`. The portable `.exe` files are for Windows only.
 
 ## Updates and the launcher
 

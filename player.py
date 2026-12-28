@@ -17,6 +17,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -393,6 +394,37 @@ def _windows_lan_adapters():
     return out
 
 
+def _linux_lan_ips():
+    """IPv4 addresses of physical Wi-Fi and Ethernet adapters (and bridges, bonds or VLANs on top of one), default route first."""
+    import fcntl
+    import socket
+    import struct
+    net = Path("/sys/class/net")
+
+    def physical(name, depth=0):
+        d = net / name
+        return (d / "device").exists() or (depth < 4 and any(physical(x.name[6:], depth + 1) for x in d.glob("lower_*")))
+
+    metric = {}
+    for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+        f = line.split()
+        if len(f) > 6 and f[1] == "00000000":
+            metric[f[0]] = min(int(f[6]), metric.get(f[0], 1 << 32))
+    out = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for d in sorted(net.iterdir()):
+            if not physical(d.name):
+                continue
+            try:
+                r = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", d.name.encode()[:15]))     # SIOCGIFADDR
+            except OSError:         # no IPv4 address
+                continue
+            ip = socket.inet_ntoa(r[20:24])
+            if LAN.is_private(ip) and not ip.startswith(("127.", "169.254.")):
+                out.append((metric.get(d.name, 1 << 32), ip))
+    return [ip for _m, ip in sorted(out, key=lambda row: row[0])]
+
+
 def phone_ips():
     """Private IPv4 addresses a phone on the home network can use, best first. VPN addresses are left out."""
     if os.name == "nt":
@@ -405,6 +437,13 @@ def phone_ips():
             return ips
         except Exception:
             return []
+    if sys.platform.startswith("linux"):
+        try:
+            ips = _linux_lan_ips()
+            if ips:
+                return ips
+        except (OSError, ValueError):
+            pass
     return [ip for ip in LAN.local_ips() if not ip.startswith("169.254.")]
 
 

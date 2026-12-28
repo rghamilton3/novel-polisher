@@ -302,7 +302,7 @@ main { padding:12px 14px; max-width:720px; margin:0 auto; }
       if (!j.running) { info.textContent = "Off. Turn it on to play these audiobooks on a phone that uses the same home Wi-Fi."; return; }
       var url = (j.urls || [])[0];
       info.innerHTML = "On the phone, open " + (j.urls || []).map(function (u) { return "<b>" + esc(u) + "</b>"; }).join(" or ") + " and type the PIN <b style='font-size:1.3em;letter-spacing:2px'>" + esc(j.pin) + "</b>, or scan the code. " +
-        "Only phones and PCs on your home network can open it. If Windows asks about the firewall, allow private networks.";
+        "Only phones and PCs on your home network can open it. If a firewall on this PC blocks it, allow private networks (TCP port " + esc(j.port) + ").";
       if (url && window.qrcode) { var q = qrcode(0, "M"); q.addData(url + "player?pin=" + j.pin); q.make(); qr.innerHTML = q.createSvgTag(5, 2); }
     }
     api("GET", "/api/player/phone").then(phone).catch(function () {});

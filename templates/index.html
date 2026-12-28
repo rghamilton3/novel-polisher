@@ -209,7 +209,8 @@ html.tv #dispCtl label { color:#f5f5f5; }
   <button id="btnModels" title="Refresh models">&#8635;</button>
 <button id="playerBtn" style="margin-left:8px" title="Open the audiobook player in its own window (1.4.0)">&#9654; Player</button>
 <button id="updBtn" class="upd" style="margin-left:4px" title="Updates: see your version, check for a new one, choose how often to check">Update</button>
-  <span id="dispCtl">
+{% if not windows %}<button id="quitBtn" style="margin-left:4px" title="Stop Novel Polisher. Running jobs are stopped and their progress is saved.">Quit</button>
+{% endif %}  <span id="dispCtl">
     <label title="Brighter colours and thicker borders, easier to read on an older TV"><input type="checkbox" id="tvTheme"> TV / high contrast</label>
     <label title="Size of all text in the app">Text size <select id="uiScale"><option value="100">100%</option><option value="110">110%</option><option value="125">125%</option><option value="140">140%</option><option value="150">150%</option><option value="175">175%</option></select></label>
   </span>
@@ -399,6 +400,7 @@ var S = { slug: "", proj: null, sel: null, gloss: null, dirty: false, poll: null
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); }
 function banner(msg, kind) { var b = $("banner"); b.className = msg ? (kind || "err") : ""; b.textContent = msg || ""; }
+var ON_WINDOWS = "{{ windows }}" === "True";
 function api(method, url, body) {
   var opt = { method: method, headers: {} };
   if (body instanceof FormData) { opt.body = body; }
@@ -1500,7 +1502,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
       $("grModel").innerHTML = ""; setBlocked(true); $("grPull").style.display = "none"; stopPoll(); return;
     }
     if (st.ollama !== "running") {
-      o.innerHTML = "<span style='color:#f88'>Ollama is not running" + (st.local ? "" : " (address " + esc(st.ollama_url) + ")") + ".</span>" + (st.local ? " Click Start Ollama, or open Ollama from the Start menu." : "");
+      o.innerHTML = "<span style='color:#f88'>Ollama is not running" + (st.local ? "" : " (address " + esc(st.ollama_url) + ")") + ".</span>" + (st.local ? " Click Start Ollama" + (ON_WINDOWS ? ", or open Ollama from the Start menu." : ".") : "");
       $("grStartOllama").style.display = st.local ? "" : "none";
       $("grModel").innerHTML = ""; setBlocked(true); $("grPull").style.display = "none"; stopPoll(); return;
     }
@@ -1845,6 +1847,12 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
       document.body.innerHTML = "<div style='padding:40px;font-size:18px'>Updating to " + esc(j.latest) + " ...<br><br>Novel Polisher closes now. The launcher opens in the browser, installs the update and starts Novel Polisher again.</div>";
     }).catch(function (e) { $("updNow").disabled = false; $("updJob").textContent = e.message; poll(false); });
   };
+  if ($("quitBtn")) $("quitBtn").onclick = function () {
+    if (!confirm("Quit Novel Polisher? Running jobs are stopped; their progress is saved.")) return;
+    api("POST", "/api/quit", {}).then(function () {
+      document.body.innerHTML = "<div style='padding:40px;font-size:18px'>Novel Polisher has been stopped. You can close this tab.</div>";
+    }).catch(function (e) { banner(e.message); });
+  };
   $("playerBtn").onclick = function () {
     api("POST", "/api/player/open_window", {}).then(function (j) { if (!j.ok) window.open("/player", "npplayer", "width=480,height=820"); })
       .catch(function () { window.open("/player", "npplayer", "width=480,height=820"); });
@@ -1861,7 +1869,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
   function fmtEta(s) { if (s == null || s <= 0) return ""; var h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return " - about " + (h ? h + " h " : "") + m + " min left"; }
   function render(j) {
     var av = j.available || {};
-    $("abAvail").textContent = av.ok ? (av.ffmpeg ? "" : "The first export downloads ffmpeg (about " + av.ffmpeg_download_mb + " MB, one time only) to make the audio files.") : (av.error || "");
+    $("abAvail").textContent = av.ok ? (av.ffmpeg ? "" : av.ffmpeg_hint || "The first export downloads ffmpeg (about " + av.ffmpeg_download_mb + " MB, one time only) to make the audio files.") : (av.error || "");
     $("abAvail").style.color = av.ok ? "" : "#f88";
     $("abStart").disabled = !av.ok || j.running;
     $("abStop").style.display = j.running ? "" : "none";
@@ -1941,7 +1949,8 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     } else {
       t = "Off. Turn it on only on the PC that should collect the logs. This PC is " + who(st) + ".";
     }
-    t += " The first time receiving is turned on, Windows Firewall asks whether to allow " + (st.frozen ? "Novel Polisher" : "Python (pythonw.exe, which runs Novel Polisher)") + ": tick Private networks and click Allow. Only computers on the home network are accepted.";
+    if (!ON_WINDOWS) t += " If this computer has a firewall, allow TCP port 5071 and UDP port 5072 on the home network. Only computers on the home network are accepted.";
+    else t += " The first time receiving is turned on, Windows Firewall asks whether to allow " + (st.frozen ? "Novel Polisher" : "Python (pythonw.exe, which runs Novel Polisher)") + ": tick Private networks and click Allow. Only computers on the home network are accepted.";
     $("lanRecvInfo").textContent = t;
     (st.events || []).forEach(function (e) {
       if (L.primed && e.id > L.last) {
@@ -1973,7 +1982,7 @@ loadPresets().then(loadModels).then(function () { return loadProjects(); }).catc
     var on = this.checked;
     api("POST", "/api/lan/settings", { receive: on, code: $("lanCode").value }).then(function (j) {
       render(j);
-      if (on && j.receiving) banner("Receiving logs from other PCs. If Windows Firewall asks now, tick Private networks and click Allow.", "info");
+      if (on && j.receiving) banner("Receiving logs from other PCs." + (ON_WINDOWS ? " If Windows Firewall asks now, tick Private networks and click Allow." : ""), "info");
       else if (on) banner("Could not start receiving: " + (j.error || "unknown error"));
     }).catch(function (e) { $("lanRecv").checked = !on; banner(e.message); });
   };

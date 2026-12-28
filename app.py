@@ -43,7 +43,7 @@ def _proj_or_404(slug):
 
 @app.get("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", windows=os.name == "nt")
 
 
 @app.get("/api/models")
@@ -681,6 +681,20 @@ def api_update_install():
             os._exit(0)
     threading.Thread(target=quit_later, name="update-quit", daemon=True).start()
     return jsonify({"ok": True, "launcher": kind})
+
+
+@app.post("/api/quit")
+def api_quit():
+    """The Quit button, shown where there is no tray icon (Linux). JSON only, so another website cannot trigger it."""
+    if not request.is_json:
+        return err("JSON expected", 415)
+
+    def quit_later():
+        time.sleep(0.5)          # let the reply reach the browser first
+        import desktop_entry
+        desktop_entry.request_quit("Quit button")
+    threading.Thread(target=quit_later, name="quit", daemon=True).start()
+    return jsonify({"ok": True})
 
 
 # ---------------------------------------------------------------- 1.4.0: Export audiobook
