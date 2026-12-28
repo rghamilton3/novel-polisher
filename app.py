@@ -685,7 +685,7 @@ def api_update_install():
 
 @app.post("/api/quit")
 def api_quit():
-    """The Quit button, shown where there is no tray icon (Linux). JSON only, so another website cannot trigger it."""
+    """The Quit button, shown on Linux, where not every desktop has a tray. JSON only, so another website cannot trigger it."""
     if not request.is_json:
         return err("JSON expected", 415)
 

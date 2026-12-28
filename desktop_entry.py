@@ -11,8 +11,9 @@ Closing the browser tab does not stop it; "Quit" on the tray icon does.
 Output goes to polisher.log next to the .exe, and fatal startup errors are shown in a message box.
 Starting it a second time while it is already running just opens the page in the browser again.
 
-On Linux there is no tray icon: the program runs in the terminal it was started from (Ctrl+C stops it) or, when the
-launcher (updater.py) started it, in the background. The "Quit" button on the page stops it in both cases.
+On Linux the program runs in the terminal it was started from (Ctrl+C stops it) or, when the launcher (updater.py)
+started it, in the background. linux_tray.py shows the tray icon on desktops that support it; the "Quit" button on the
+page always works.
 """
 import ctypes
 import io
@@ -522,9 +523,19 @@ def request_quit(reason=""):
 
 
 def _run_tray(url, stop_server):
-    """Show the tray icon until "Quit" is chosen. Returns False if the tray could not be started."""
+    """Show the tray icon until "Quit" is chosen. Returns False if the tray could not be started, and on Linux, where
+    the icon runs in its own thread and the caller keeps the program going."""
     _TRAY["stop"] = stop_server
     if os.name != "nt":
+        if sys.platform.startswith("linux") and has_desktop():
+            try:
+                import linux_tray
+                linux_tray.start(APP_TITLE, _icon_pixels, [
+                    ("Open Novel Polisher", lambda: _open_page(url)),
+                    ("Audiobook player", lambda: _open_player(url)),
+                    ("Quit", lambda: request_quit("tray icon"))], _say)
+            except Exception as e:
+                _say("Tray icon is not available: %s" % e)
         return False
     try:
         tray = _WinTray(url)

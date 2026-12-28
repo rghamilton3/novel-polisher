@@ -27,7 +27,7 @@ Books, progress, glossaries and settings are saved in `projects/`, uploaded EPUB
 1. Install [Ollama](https://ollama.com/download/linux). To use Ollama on another computer instead, set `ollama_url` at the top of `prompts.json` (for example `http://192.168.1.20:11434`) before adding books; each book keeps the address it was created with.
 2. Run `./update_and_run.sh`. The first start creates `listen_env/` and installs the Python packages there (`setup_linux.sh`). A setup page then offers to download the language model, and starts Novel Polisher in the background.
 
-`./run.sh` skips the setup page and runs Novel Polisher in the terminal. There is no tray icon on Linux: stop it with the **Quit** button on the page, or with Ctrl+C when it runs in the terminal. For the Listen tab and audiobook export, run `./setup_linux.sh --listen` and install `ffmpeg` from your package manager. To use a certain Python: `PYTHON=/usr/bin/python3.13 ./setup_linux.sh`. The portable `.exe` files are for Windows only.
+`./run.sh` skips the setup page and runs Novel Polisher in the terminal. It shows a tray icon on KDE Plasma and other desktops with a system tray (GNOME needs the AppIndicator extension). Stop it from the tray icon, with the **Quit** button on the page, or with Ctrl+C when it runs in the terminal. For the Listen tab and audiobook export, run `./setup_linux.sh --listen` and install `ffmpeg` from your package manager. To use a certain Python: `PYTHON=/usr/bin/python3.13 ./setup_linux.sh`. The portable `.exe` files are for Windows only.
 
 ## Updates and the launcher
 
